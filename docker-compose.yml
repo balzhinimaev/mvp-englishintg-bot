@@ -3,8 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: buryat-bot:latest
-    container_name: buryat-bot
+    image: englishintg-bot:latest
+    container_name: englishintg-bot
     restart: unless-stopped
     
     env_file:

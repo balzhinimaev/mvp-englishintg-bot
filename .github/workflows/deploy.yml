@@ -16,54 +16,55 @@ jobs:
       packages: write
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Log in to Container Registry
-      uses: docker/login-action@v3
-      with:
-        registry: ${{ env.REGISTRY }}
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Build and push Docker image
-      uses: docker/build-push-action@v5
-      with:
-        context: .
-        push: true
-        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
 
-    - name: Deploy to VPS
-      uses: appleboy/ssh-action@v1.0.0
-      with:
-        host: ${{ secrets.VPS_HOST }}
-        username: ${{ secrets.VPS_USER }}
-        key: ${{ secrets.VPS_SSH_KEY }}
-        script: |
-          mkdir -p /opt/bot && cd /opt/bot
-          
-          # Всегда пересоздаем docker-compose.yml для актуальности
-          cat > docker-compose.yml << EOF
-          services:
-            bot:
-              image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-              container_name: buryat-bot
-              restart: unless-stopped
-              env_file:
-                - .env
-              environment:
-                - NODE_ENV=production
-                - PORT=${{ secrets.BOT_PORT }}
-              ports:
-                - "${{ secrets.BOT_PORT }}:${{ secrets.BOT_PORT }}"
-              logging:
-                driver: json-file
-                options:
-                  max-size: "10m"
-                  max-file: "3"
-          EOF
-          
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          docker compose down || true
-          docker compose up -d
-          docker system prune -f
+      - name: Deploy to VPS
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || '22' }}
+          script: |
+            set -euo pipefail
+
+            APP_NAME="englishintg-bot"
+            APP_PORT="${{ vars.BOT_PORT || '5001' }}"
+            DEPLOY_PATH="${{ vars.DEPLOY_PATH || '/home/clawd/apps/mvp-englishintg-bot' }}"
+            IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+
+            mkdir -p "${DEPLOY_PATH}"
+            cd "${DEPLOY_PATH}"
+
+            # .env should be provisioned on server once
+            test -f .env
+
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            docker pull "${IMAGE}"
+
+            docker rm -f "${APP_NAME}" || true
+
+            docker run -d \
+              --name "${APP_NAME}" \
+              --restart unless-stopped \
+              --env-file .env \
+              -p "${APP_PORT}:${APP_PORT}" \
+              "${IMAGE}"
+
+            sleep 3
+            curl -fsS "http://127.0.0.1:${APP_PORT}/bot-api/health" >/dev/null
+            echo "Deploy ok"

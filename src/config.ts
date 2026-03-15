@@ -35,23 +35,27 @@ function getEnvNumber(name: string, defaultValue?: number): number {
 export const config: Config = {
   BOT_TOKEN: getEnvVar('BOT_TOKEN'),
   BOT_USERNAME: getEnvVar('BOT_USERNAME'),
-  API_BASE_URL: getEnvVar('API_BASE_URL', 'https://burlive.ru/api/v2'),
+  API_BASE_URL: getEnvVar('API_BASE_URL', 'https://englishintg.ru'),
   MINI_APP_STARTAPP_ENABLED: getEnvBoolean('MINI_APP_STARTAPP_ENABLED', true),
-  MINI_APP_URL: getEnvVar('MINI_APP_URL', 'https://your-mini-app-domain.com'),
-  PORT: getEnvNumber('PORT'),
-  WEBHOOK_PATH: getEnvVar('WEBHOOK_PATH', '/webhook'),
+  MINI_APP_URL: getEnvVar('MINI_APP_URL', 'https://englishintg.ru/webapp/'),
+  PORT: getEnvNumber('PORT', 5001),
+  WEBHOOK_PATH: getEnvVar('WEBHOOK_PATH', '/bot'),
   LOG_LEVEL: (getEnvVar('LOG_LEVEL', 'info') as Config['LOG_LEVEL']),
   SENTRY_DSN: process.env.SENTRY_DSN,
   LOG_CHANNEL_ID: process.env.LOG_CHANNEL_ID,
-  LOG_CHANNEL_ENABLED: getEnvBoolean('LOG_CHANNEL_ENABLED', true),
+  LOG_CHANNEL_ENABLED: getEnvBoolean('LOG_CHANNEL_ENABLED', false),
   API_SECRET_KEY: process.env.API_SECRET_KEY,
   PAYMENT_LOG_ENABLED: getEnvBoolean('PAYMENT_LOG_ENABLED', true),
 };
 
 // Validate required config
-const requiredVars = ['BOT_TOKEN', 'BOT_USERNAME', 'PORT', 'API_SECRET_KEY', 'LOG_CHANNEL_ID'];
+const requiredVars = ['BOT_TOKEN', 'BOT_USERNAME'];
 for (const varName of requiredVars) {
   if (!config[varName as keyof Config]) {
     throw new Error(`Missing required environment variable: ${varName}`);
   }
+}
+
+if (config.PAYMENT_LOG_ENABLED && !config.API_SECRET_KEY) {
+  throw new Error('Missing required environment variable: API_SECRET_KEY (required when PAYMENT_LOG_ENABLED=true)');
 }
