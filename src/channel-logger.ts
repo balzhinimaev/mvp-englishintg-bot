@@ -1,15 +1,32 @@
+import { Context, Telegraf } from 'telegraf';
 import { config } from './config';
 import { UserStartLog, PaymentLog, PaymentCreationLog, TelegramStarsInvoiceLog, UTMParams } from './types';
-import { logger } from './utils';
+import { logger, escapeHtml } from './utils';
 
-// Используем any для упрощения типизации телеграм бота
-type TelegramBot = any;
+// Логгеру нужен только bot.telegram.* (sendMessage/getChat)
+type TelegramBot = Telegraf<Context>;
+
+/** Параметры для logError */
+export interface ErrorLog {
+  message: string;
+  stack?: string;
+  context: string;
+  userId?: number;
+}
 
 export class ChannelLogger {
   private bot: TelegramBot;
   private channelId?: string;
   private isEnabled: boolean;
   private userStartCache = new Set<number>(); // Кеш для отслеживания первого запуска
+
+  // Троттлинг репортов об ошибках (защита канала от шторма ошибок)
+  private static readonly ERROR_PER_KEY_INTERVAL_MS = 60_000; // 1 сообщение в 60с на message-ключ
+  private static readonly ERROR_HOURLY_LIMIT = 10; // не больше 10 сообщений об ошибках в час
+  private static readonly ERROR_MESSAGE_MAX_LENGTH = 400;
+  private errorLastSentByKey = new Map<string, number>();
+  private errorHourWindowStart = 0;
+  private errorHourCount = 0;
 
   constructor(bot: TelegramBot) {
     this.bot = bot;
@@ -20,6 +37,68 @@ export class ChannelLogger {
       enabled: this.isEnabled,
       channelId: this.channelId ? `***${this.channelId.slice(-4)}` : 'none',
     });
+  }
+
+  /**
+   * Логирование критичной ошибки бота в канал.
+   * Троттлинг: не чаще 1 сообщения в 60с на один message-ключ
+   * и не больше 10 сообщений в час суммарно (счётчики в памяти).
+   */
+  async logError(err: ErrorLog): Promise<void> {
+    if (!this.isEnabled || !this.channelId) {
+      return;
+    }
+
+    const now = Date.now();
+
+    // Суммарный лимит: скользящее окно в 1 час
+    if (now - this.errorHourWindowStart >= 3_600_000) {
+      this.errorHourWindowStart = now;
+      this.errorHourCount = 0;
+    }
+    if (this.errorHourCount >= ChannelLogger.ERROR_HOURLY_LIMIT) {
+      return;
+    }
+
+    // Пер-ключевой лимит: одинаковый message — не чаще раза в минуту
+    const key = err.message;
+    const lastSent = this.errorLastSentByKey.get(key);
+    if (lastSent !== undefined && now - lastSent < ChannelLogger.ERROR_PER_KEY_INTERVAL_MS) {
+      return;
+    }
+    this.errorLastSentByKey.set(key, now);
+    this.errorHourCount++;
+
+    // Не даём Map расти бесконечно при разнообразных сообщениях
+    if (this.errorLastSentByKey.size > 200) {
+      for (const [k, sentAt] of this.errorLastSentByKey) {
+        if (now - sentAt >= ChannelLogger.ERROR_PER_KEY_INTERVAL_MS) {
+          this.errorLastSentByKey.delete(k);
+        }
+      }
+    }
+
+    try {
+      const truncatedMessage = err.message.length > ChannelLogger.ERROR_MESSAGE_MAX_LENGTH
+        ? `${err.message.slice(0, ChannelLogger.ERROR_MESSAGE_MAX_LENGTH)}…`
+        : err.message;
+
+      const userIdText = err.userId ? `\n👤 <b>User ID:</b> <code>${err.userId}</code>` : '';
+
+      const message = `🔴 <b>Bot error</b> [${escapeHtml(err.context)}]\n\n<code>${escapeHtml(truncatedMessage)}</code>${userIdText}`;
+
+      await this.bot.telegram.sendMessage(this.channelId, message, {
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (sendError: any) {
+      // Ошибка при отправке репорта об ошибке — только в обычный лог
+      logger.error('Failed to log error to channel', {
+        context: err.context,
+        channelId: this.channelId,
+        error: sendError.message,
+      });
+    }
   }
 
   /**
@@ -44,7 +123,7 @@ export class ChannelLogger {
       
       await this.bot.telegram.sendMessage(this.channelId, message, {
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       });
 
       logger.info('User start logged to channel', {
@@ -74,21 +153,21 @@ export class ChannelLogger {
     
     // Форматирование имени пользователя
     const userInfo = [];
-    if (firstName) userInfo.push(firstName);
-    if (lastName) userInfo.push(lastName);
+    if (firstName) userInfo.push(escapeHtml(firstName));
+    if (lastName) userInfo.push(escapeHtml(lastName));
     const displayName = userInfo.length > 0 ? userInfo.join(' ') : 'Без имени';
-    const usernameText = username ? `@${username}` : 'без username';
-    
+    const usernameText = username ? `@${escapeHtml(username)}` : 'без username';
+
     // Форматирование UTM параметров
     const utmParts = [];
-    if (utm.utm_source) utmParts.push(`source: ${utm.utm_source}`);
-    if (utm.utm_campaign) utmParts.push(`campaign: ${utm.utm_campaign}`);
-    if (utm.utm_medium) utmParts.push(`medium: ${utm.utm_medium}`);
-    if (utm.utm_term) utmParts.push(`term: ${utm.utm_term}`);
-    if (utm.utm_content) utmParts.push(`content: ${utm.utm_content}`);
-    
+    if (utm.utm_source) utmParts.push(`source: ${escapeHtml(utm.utm_source)}`);
+    if (utm.utm_campaign) utmParts.push(`campaign: ${escapeHtml(utm.utm_campaign)}`);
+    if (utm.utm_medium) utmParts.push(`medium: ${escapeHtml(utm.utm_medium)}`);
+    if (utm.utm_term) utmParts.push(`term: ${escapeHtml(utm.utm_term)}`);
+    if (utm.utm_content) utmParts.push(`content: ${escapeHtml(utm.utm_content)}`);
+
     const utmText = utmParts.length > 0 ? utmParts.join(', ') : 'без UTM';
-    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${promoId}` : '';
+    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${escapeHtml(promoId)}` : '';
     
     // Форматирование времени
     const timeText = timestamp.toLocaleString('ru-RU', {
@@ -158,7 +237,7 @@ export class ChannelLogger {
       
       await this.bot.telegram.sendMessage(this.channelId, message, {
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       });
 
       logger.info('Payment logged to channel', {
@@ -201,26 +280,26 @@ export class ChannelLogger {
     
     // Форматирование имени пользователя
     const userInfo = [];
-    if (firstName) userInfo.push(firstName);
-    if (lastName) userInfo.push(lastName);
+    if (firstName) userInfo.push(escapeHtml(firstName));
+    if (lastName) userInfo.push(escapeHtml(lastName));
     const displayName = userInfo.length > 0 ? userInfo.join(' ') : 'Без имени';
-    const usernameText = username ? `@${username}` : 'без username';
-    
+    const usernameText = username ? `@${escapeHtml(username)}` : 'без username';
+
     // Форматирование времени до платежа
     const timeToPaymentText = this.formatTimeToPayment(timeToPayment);
-    
+
     // Форматирование UTM параметров
     const utmParts = [];
-    if (utm?.utm_source) utmParts.push(`source: ${utm.utm_source}`);
-    if (utm?.utm_campaign) utmParts.push(`campaign: ${utm.utm_campaign}`);
-    if (utm?.utm_medium) utmParts.push(`medium: ${utm.utm_medium}`);
-    if (utm?.utm_term) utmParts.push(`term: ${utm.utm_term}`);
-    if (utm?.utm_content) utmParts.push(`content: ${utm.utm_content}`);
-    
+    if (utm?.utm_source) utmParts.push(`source: ${escapeHtml(utm.utm_source)}`);
+    if (utm?.utm_campaign) utmParts.push(`campaign: ${escapeHtml(utm.utm_campaign)}`);
+    if (utm?.utm_medium) utmParts.push(`medium: ${escapeHtml(utm.utm_medium)}`);
+    if (utm?.utm_term) utmParts.push(`term: ${escapeHtml(utm.utm_term)}`);
+    if (utm?.utm_content) utmParts.push(`content: ${escapeHtml(utm.utm_content)}`);
+
     const utmText = utmParts.length > 0 ? utmParts.join(', ') : 'без UTM';
-    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${promoId}` : '';
-    const tariffText = tariffName ? `\n📦 <b>Тариф:</b> ${tariffName}` : '';
-    const productText = product ? ` (${product})` : '';
+    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${escapeHtml(promoId)}` : '';
+    const tariffText = tariffName ? `\n📦 <b>Тариф:</b> ${escapeHtml(tariffName)}` : '';
+    const productText = product ? ` (${escapeHtml(product)})` : '';
     
     // Форматирование времени
     const registrationTimeText = registrationTime.toLocaleString('ru-RU', {
@@ -311,22 +390,22 @@ export class ChannelLogger {
 
       // Форматирование имени пользователя
       const userInfo = [];
-      if (firstName) userInfo.push(firstName);
-      if (lastName) userInfo.push(lastName);
+      if (firstName) userInfo.push(escapeHtml(firstName));
+      if (lastName) userInfo.push(escapeHtml(lastName));
       const displayName = userInfo.length > 0 ? userInfo.join(' ') : 'Без имени';
-      const usernameText = username ? `@${username}` : 'без username';
-      
+      const usernameText = username ? `@${escapeHtml(username)}` : 'без username';
+
       // Форматирование UTM параметров
       const utmParts = [];
-      if (utm?.utm_source) utmParts.push(`source: ${utm.utm_source}`);
-      if (utm?.utm_campaign) utmParts.push(`campaign: ${utm.utm_campaign}`);
-      if (utm?.utm_medium) utmParts.push(`medium: ${utm.utm_medium}`);
-      if (utm?.utm_term) utmParts.push(`term: ${utm.utm_term}`);
-      if (utm?.utm_content) utmParts.push(`content: ${utm.utm_content}`);
-      
+      if (utm?.utm_source) utmParts.push(`source: ${escapeHtml(utm.utm_source)}`);
+      if (utm?.utm_campaign) utmParts.push(`campaign: ${escapeHtml(utm.utm_campaign)}`);
+      if (utm?.utm_medium) utmParts.push(`medium: ${escapeHtml(utm.utm_medium)}`);
+      if (utm?.utm_term) utmParts.push(`term: ${escapeHtml(utm.utm_term)}`);
+      if (utm?.utm_content) utmParts.push(`content: ${escapeHtml(utm.utm_content)}`);
+
       const utmText = utmParts.length > 0 ? utmParts.join(', ') : 'без UTM';
-      const promoText = promoId ? `\n🎫 <b>Промо:</b> ${promoId}` : '';
-      const tariffText = tariffName ? `\n📦 <b>Тариф:</b> ${tariffName}` : '';
+      const promoText = promoId ? `\n🎫 <b>Промо:</b> ${escapeHtml(promoId)}` : '';
+      const tariffText = tariffName ? `\n📦 <b>Тариф:</b> ${escapeHtml(tariffName)}` : '';
       
       // Форматирование времени
       const timestampText = timestamp.toLocaleString('ru-RU', {
@@ -352,7 +431,7 @@ export class ChannelLogger {
 
       const result = await this.bot.telegram.sendMessage(this.channelId!, message, {
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       });
 
       logger.info('Payment creation logged to channel successfully', {
@@ -387,7 +466,7 @@ export class ChannelLogger {
       
       await this.bot.telegram.sendMessage(this.channelId, message, {
         parse_mode: 'HTML',
-        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       });
 
       logger.info('Telegram Stars invoice logged to channel', {
@@ -431,22 +510,22 @@ export class ChannelLogger {
     
     // Форматирование имени пользователя
     const userInfo = [];
-    if (firstName) userInfo.push(firstName);
-    if (lastName) userInfo.push(lastName);
+    if (firstName) userInfo.push(escapeHtml(firstName));
+    if (lastName) userInfo.push(escapeHtml(lastName));
     const displayName = userInfo.length > 0 ? userInfo.join(' ') : 'Без имени';
-    const usernameText = username ? `@${username}` : 'без username';
-    
+    const usernameText = username ? `@${escapeHtml(username)}` : 'без username';
+
     // Форматирование UTM параметров
     const utmParts = [];
-    if (utm?.utm_source) utmParts.push(`source: ${utm.utm_source}`);
-    if (utm?.utm_campaign) utmParts.push(`campaign: ${utm.utm_campaign}`);
-    if (utm?.utm_medium) utmParts.push(`medium: ${utm.utm_medium}`);
-    if (utm?.utm_term) utmParts.push(`term: ${utm.utm_term}`);
-    if (utm?.utm_content) utmParts.push(`content: ${utm.utm_content}`);
-    
+    if (utm?.utm_source) utmParts.push(`source: ${escapeHtml(utm.utm_source)}`);
+    if (utm?.utm_campaign) utmParts.push(`campaign: ${escapeHtml(utm.utm_campaign)}`);
+    if (utm?.utm_medium) utmParts.push(`medium: ${escapeHtml(utm.utm_medium)}`);
+    if (utm?.utm_term) utmParts.push(`term: ${escapeHtml(utm.utm_term)}`);
+    if (utm?.utm_content) utmParts.push(`content: ${escapeHtml(utm.utm_content)}`);
+
     const utmText = utmParts.length > 0 ? utmParts.join(', ') : 'без UTM';
-    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${promoId}` : '';
-    const descriptionText = description ? `\n📝 <b>Описание:</b> ${description}` : '';
+    const promoText = promoId ? `\n🎫 <b>Промо:</b> ${escapeHtml(promoId)}` : '';
+    const descriptionText = description ? `\n📝 <b>Описание:</b> ${escapeHtml(description)}` : '';
     const flexibleText = isFlexible ? '\n💡 <b>Гибкая цена:</b> включена' : '';
     
     // Форматирование времени
@@ -463,10 +542,10 @@ export class ChannelLogger {
 
 👤 <b>Пользователь:</b> ${displayName} (${usernameText})
 🆔 <b>ID:</b> <code>${userId}</code>
-📦 <b>Товар:</b> ${productName}${descriptionText}
-💰 <b>Сумма:</b> ${amount} ${currency}${flexibleText}
+📦 <b>Товар:</b> ${escapeHtml(productName)}${descriptionText}
+💰 <b>Сумма:</b> ${amount} ${escapeHtml(currency)}${flexibleText}
 🆔 <b>Payment ID:</b> <code>${paymentId}</code>
-🔗 <b>Ссылка:</b> <a href="${invoiceLink}">Открыть инвойс</a>
+🔗 <b>Ссылка:</b> <a href="${escapeHtml(invoiceLink)}">Открыть инвойс</a>
 📊 <b>UTM:</b> ${utmText}${promoText}
 ⏰ <b>Время:</b> ${timestampText} (МСК)`;
   }

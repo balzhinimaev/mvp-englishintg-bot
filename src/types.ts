@@ -21,7 +21,6 @@ export interface Config {
   PORT: number;
   WEBHOOK_PATH: string;
   LOG_LEVEL: 'error' | 'warn' | 'info' | 'debug';
-  SENTRY_DSN?: string;
   LOG_CHANNEL_ID?: string;
   LOG_CHANNEL_ENABLED: boolean;
   API_SECRET_KEY?: string;
@@ -105,7 +104,7 @@ export interface PaymentCreationLogRequest {
   userId: number;
   username?: string; // Опционально, передается из user.username
   firstName: string; // Обязательно
-  lastName: string; // Обязательно
+  lastName?: string; // Опционально — у многих пользователей Telegram фамилии нет
   paymentId: string;
   amount: number;
   currency: string;

@@ -120,6 +120,17 @@ export function hasValidUtm(utm: UTMParams): boolean {
 }
 
 /**
+ * Экранирование пользовательских/внешних данных перед вставкой в HTML (parse_mode: 'HTML').
+ * Заменяет &, <, > чтобы избежать поломки разметки и HTML-инъекций.
+ */
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
  * Логирование с уровнями
  */
 export const logger = {

@@ -1,6 +1,20 @@
 import { Request, Response, NextFunction } from 'express';
+import { timingSafeEqual } from 'crypto';
 import { config } from './config';
 import { logger } from './utils';
+
+/**
+ * Timing-safe string comparison. Returns false immediately if lengths differ
+ * (length is not secret-derived enough to matter here) to avoid throwing.
+ */
+function safeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
 
 /**
  * Middleware for API key authentication
@@ -36,11 +50,10 @@ export function authenticateApiKey(req: Request, res: Response, next: NextFuncti
     ? authHeader.slice(7) 
     : authHeader;
 
-  if (token !== config.API_SECRET_KEY) {
+  if (!safeCompare(token, config.API_SECRET_KEY)) {
     logger.warn('Invalid API key', {
       ip: req.ip,
       userAgent: req.get('User-Agent'),
-      providedKey: token.substring(0, 8) + '...', // Log only first 8 chars for security
     });
     
     res.status(401).json({

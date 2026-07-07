@@ -41,7 +41,6 @@ export const config: Config = {
   PORT: getEnvNumber('PORT', 5001),
   WEBHOOK_PATH: getEnvVar('WEBHOOK_PATH', '/bot'),
   LOG_LEVEL: (getEnvVar('LOG_LEVEL', 'info') as Config['LOG_LEVEL']),
-  SENTRY_DSN: process.env.SENTRY_DSN,
   LOG_CHANNEL_ID: process.env.LOG_CHANNEL_ID,
   LOG_CHANNEL_ENABLED: getEnvBoolean('LOG_CHANNEL_ENABLED', false),
   API_SECRET_KEY: process.env.API_SECRET_KEY,

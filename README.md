@@ -1,4 +1,4 @@
-# Бурятский язык - Telegram Bot
+# English in TG — Telegram Bot
 
 Простой Telegram бот на вебхуках для работы с Mini App. Обеспечивает регистрацию и вовлечение пользователей в Mini App, сбор UTM параметров как лидов и быстрый переход в Mini App.
 
@@ -38,7 +38,7 @@ BOT_TOKEN=your_bot_token_here
 BOT_USERNAME=your_bot_username_here
 
 # API Configuration
-API_BASE_URL=https://burlive.ru/api/v2
+API_BASE_URL=https://englishintg.ru
 
 # Mini App Configuration
 MINI_APP_STARTAPP_ENABLED=true

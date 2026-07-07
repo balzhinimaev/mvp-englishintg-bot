@@ -1,16 +1,13 @@
-import { Telegraf } from 'telegraf';
-import express from 'express';
+import { Context, Telegraf } from 'telegraf';
+import express, { Request, Response, NextFunction } from 'express';
 import { config } from './config';
 import { ApiService } from './api';
-import { parsePayload, createStartAppParam, createMiniAppLink, hasValidUtm, logger } from './utils';
-import { LeadData, UserStartLog, PaymentLog, PaymentLogRequest, PaymentCreationLog, PaymentCreationLogRequest, TelegramStarsPaymentRequest, TelegramStarsPaymentResponse, TelegramStarsInvoiceLog } from './types';
+import { parsePayload, createStartAppParam, createMiniAppLink, hasValidUtm, logger, escapeHtml } from './utils';
+import { LeadData, UserStartLog, PaymentLog, PaymentLogRequest, PaymentCreationLog, PaymentCreationLogRequest } from './types';
 import { ChannelLogger } from './channel-logger';
 import { authenticateApiKey, requirePaymentLogging } from './auth-middleware';
 
-// Используем any для упрощения типизации в данном примере
-type BotContext = any;
-
-const bot = new Telegraf<BotContext>(config.BOT_TOKEN);
+const bot = new Telegraf<Context>(config.BOT_TOKEN);
 
 // Инициализация канального логгера
 const channelLogger = new ChannelLogger(bot);
@@ -19,16 +16,58 @@ const channelLogger = new ChannelLogger(bot);
 const app = express();
 app.use(express.json({ limit: '2mb' })); // безопаснее для больших апдейтов
 
+// Лёгкий in-memory rate limiter для /bot-api/* (до auth): max 60 req/мин с одного IP.
+// Без внешних зависимостей; окно фиксированное, счётчики в памяти.
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 60;
+const rateLimitBuckets = new Map<string, { count: number; windowStart: number }>();
+
+function botApiRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  const bucket = rateLimitBuckets.get(ip);
+
+  if (!bucket || now - bucket.windowStart >= RATE_LIMIT_WINDOW_MS) {
+    rateLimitBuckets.set(ip, { count: 1, windowStart: now });
+
+    // Периодическая чистка устаревших бакетов, чтобы Map не рос бесконечно
+    if (rateLimitBuckets.size > 10_000) {
+      for (const [key, b] of rateLimitBuckets) {
+        if (now - b.windowStart >= RATE_LIMIT_WINDOW_MS) {
+          rateLimitBuckets.delete(key);
+        }
+      }
+    }
+
+    next();
+    return;
+  }
+
+  bucket.count++;
+  if (bucket.count > RATE_LIMIT_MAX_REQUESTS) {
+    logger.warn('Rate limit exceeded for /bot-api', { ip, count: bucket.count });
+    res.status(429).json({
+      success: false,
+      error: 'Too many requests',
+    });
+    return;
+  }
+
+  next();
+}
+
+app.use('/bot-api', botApiRateLimiter);
+
 // Защищенный эндпоинт для логирования платежей
 app.post('/bot-api/payment-log', authenticateApiKey, requirePaymentLogging, async (req, res) => {
   try {
     const paymentData: PaymentLogRequest = req.body;
-    
-    // Логируем входящие данные
+
+    // Логируем только идентификаторы — полный body содержит PII
     logger.info('Received payment log request', {
-      body: paymentData,
       userId: paymentData.userId,
       paymentId: paymentData.paymentId,
+      amount: paymentData.amount,
     });
     
     // Валидация обязательных полей
@@ -89,12 +128,12 @@ app.post('/bot-api/payment-log', authenticateApiKey, requirePaymentLogging, asyn
     });
 
     // Отправляем уведомление пользователю в Telegram
-    const tariffName = paymentData.tariffName || 'ваша подписка';
-    const notificationMessage = 
+    const tariffName = escapeHtml(paymentData.tariffName || 'ваша подписка');
+    const notificationMessage =
       `✅ Платеж успешно обработан!\n\n` +
-      `Ваша подписка '${tariffName}' активирована.\n\n` +
-      `🆔 ID платежа: <code>${paymentData.paymentId}</code>\n` +
-      `💰 Сумма: ${paymentData.amount} ${paymentData.currency}`;
+      `Подписка «<b>${tariffName}</b>» активирована.\n\n` +
+      `💰 Сумма: ${paymentData.amount} ${paymentData.currency}\n\n` +
+      `Если возникнут вопросы по платежу — команда /paysupport.`;
 
     // Асинхронно отправляем уведомление, не блокируем ответ API
     bot.telegram.sendMessage(paymentData.userId, notificationMessage, {
@@ -133,6 +172,12 @@ app.post('/bot-api/payment-log', authenticateApiKey, requirePaymentLogging, asyn
       stack: error.stack,
     });
 
+    channelLogger.logError({
+      message: error.message,
+      stack: error.stack,
+      context: 'payment-log',
+    }).catch(() => {});
+
     return res.status(500).json({
       success: false,
       error: 'Internal server error'
@@ -140,203 +185,49 @@ app.post('/bot-api/payment-log', authenticateApiKey, requirePaymentLogging, asyn
   }
 });
 
-// Эндпоинт для создания платежа через Telegram Stars
-app.post('/bot-api/telegram-stars/payment', authenticateApiKey, async (req, res) => {
+// Отправка пуш-сообщения пользователю (реактивационные напоминания от API).
+// Текст приходит от нашего доверенного API — уже с HTML; дополнительно не экранируем.
+app.post('/bot-api/send-message', authenticateApiKey, async (req, res) => {
   try {
-    // Логируем входящий запрос для отладки
-    logger.info('Received Telegram Stars payment request', {
-      body: req.body,
-      headers: req.headers
-    });
-
-    const paymentData: TelegramStarsPaymentRequest = req.body;
-    
-    // Валидация обязательных полей
-    if (!paymentData || !paymentData.userId || !paymentData.productName || !paymentData.amount) {
-      logger.warn('Missing required fields in Telegram Stars payment request', {
-        hasPaymentData: !!paymentData,
-        userId: paymentData?.userId,
-        productName: paymentData?.productName,
-        amount: paymentData?.amount
-      });
-      
-      return res.status(400).json({
-        success: false,
-        error: 'Missing required fields: userId, productName, amount'
-      });
-    }
-
-    // Валидация валюты (должна быть XTR для Telegram Stars)
-    if (paymentData.currency && paymentData.currency !== 'XTR') {
-      return res.status(400).json({
-        success: false,
-        error: 'Currency must be XTR for Telegram Stars'
-      });
-    }
-
-    // Валидация количества звезд (должно быть положительным числом)
-    if (paymentData.amount <= 0) {
-      return res.status(400).json({
-        success: false,
-        error: 'Amount must be a positive number'
-      });
-    }
-
-    // Генерируем уникальный ID платежа
-    const paymentId = `stars_${Date.now()}_${paymentData.userId}`;
-    
-    // Подготавливаем данные для создания инвойса
-    // ВАЖНО: для Telegram Stars НЕ используем baseAmount * 100!
-    const invoiceData: any = {
-      title: paymentData.productName,
-      description: paymentData.description || `Покупка: ${paymentData.productName}`,
-      payload: paymentData.payload || paymentId,
-      provider_token: '', // Для Telegram Stars не нужен
-      currency: 'XTR',
-      prices: [{
-        label: paymentData.productName,
-        amount: paymentData.amount // Прямое значение без умножения на 100
-      }],
-      // Убираем все поля, которые не поддерживаются для Stars
-      need_name: false,
-      need_phone_number: false,
-      need_email: false,
-      need_shipping_address: false,
-      send_phone_number_to_provider: false,
-      send_email_to_provider: false,
-      is_flexible: false // Stars не поддерживают гибкие цены
+    const { userId, text, buttonText, deepLink } = req.body as {
+      userId?: number;
+      text?: string;
+      buttonText?: string;
+      deepLink?: string;
     };
 
-    // Добавляем только поддерживаемые опциональные поля
-    if (paymentData.photoUrl) {
-      invoiceData.photo_url = paymentData.photoUrl;
-    }
-    if (paymentData.photoSize) {
-      invoiceData.photo_size = paymentData.photoSize;
-    }
-    if (paymentData.photoWidth) {
-      invoiceData.photo_width = paymentData.photoWidth;
-    }
-    if (paymentData.photoHeight) {
-      invoiceData.photo_height = paymentData.photoHeight;
+    if (!userId || !text) {
+      return res.status(400).json({ success: false, error: 'Missing required fields: userId, text' });
     }
 
-    // НЕ добавляем поля для гибких цен и чаевых - Stars их не поддерживают
-    // НЕ добавляем provider_data - не нужен для Stars
+    // deepLink → t.me/<bot>?startapp=<param> (открывает Mini App с start_param);
+    // без него — обычная web_app кнопка на корень приложения.
+    const label = buttonText || '🚀 Открыть приложение';
+    const button = deepLink
+      ? { text: label, url: createMiniAppLink(config.BOT_USERNAME, deepLink) }
+      : { text: label, web_app: { url: config.MINI_APP_URL } };
 
-    // Создаем инвойс через Telegram Bot API
-    let invoiceLink: string;
     try {
-      // Логируем данные инвойса для отладки
-      logger.info('Creating Telegram Stars invoice', {
-        userId: paymentData.userId,
-        productName: paymentData.productName,
-        amount: paymentData.amount,
-        invoiceData: invoiceData
+      await bot.telegram.sendMessage(userId, text, {
+        parse_mode: 'HTML',
+        link_preview_options: { is_disabled: true },
+        reply_markup: { inline_keyboard: [[button]] },
       });
-
-      // Используем прямой HTTP запрос к Telegram Bot API
-      const telegramApiUrl = `https://api.telegram.org/bot${config.BOT_TOKEN}/createInvoiceLink`;
-      const response = await fetch(telegramApiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(invoiceData)
-      });
-      
-      const result = await response.json() as { ok: boolean; result?: string; description?: string };
-      
-      if (!result.ok) {
-        // Логируем детали ошибки
-        logger.error('Telegram API error details', {
-          error: result.description,
-          invoiceData: invoiceData
-        });
-        throw new Error(result.description || 'Failed to create invoice');
+      return res.json({ success: true, delivered: true });
+    } catch (err: any) {
+      // 403 = пользователь заблокировал бота: это не ошибка эндпоинта
+      const code = err?.response?.error_code;
+      const delivered = false;
+      if (code === 403) {
+        logger.info('Push not delivered — user blocked bot', { userId });
+      } else {
+        logger.warn('Push send failed', { userId, error: err?.message, code });
       }
-      
-      if (!result.result) {
-        throw new Error('No invoice link received from Telegram API');
-      }
-      
-      invoiceLink = result.result;
-    } catch (error: any) {
-      logger.error('Failed to create Telegram Stars invoice', {
-        userId: paymentData.userId,
-        productName: paymentData.productName,
-        amount: paymentData.amount,
-        error: error.message
-      });
-      
-      return res.status(500).json({
-        success: false,
-        error: 'Failed to create payment invoice',
-        details: error.message
-      });
+      return res.json({ success: true, delivered });
     }
-
-    // Логируем создание платежа
-    logger.info('Telegram Stars payment created', {
-      userId: paymentData.userId,
-      paymentId,
-      productName: paymentData.productName,
-      amount: paymentData.amount,
-      invoiceLink
-    });
-
-    // Логируем создание инвойса в канал
-    const invoiceLog: TelegramStarsInvoiceLog = {
-      userId: paymentData.userId,
-      username: paymentData.username,
-      firstName: paymentData.firstName,
-      lastName: paymentData.lastName,
-      paymentId,
-      productName: paymentData.productName,
-      description: paymentData.description,
-      amount: paymentData.amount,
-      currency: 'XTR',
-      invoiceLink,
-      isFlexible: false, // Всегда false для Stars
-      timestamp: new Date(),
-      utm: paymentData.utm,
-      promoId: paymentData.promoId,
-    };
-    
-    // Асинхронно отправляем лог в канал
-    channelLogger.logTelegramStarsInvoice(invoiceLog).catch((error: any) => {
-      logger.error('Failed to log Telegram Stars invoice to channel', { 
-        userId: paymentData.userId, 
-        paymentId,
-        error: error.message 
-      });
-    });
-
-    // Отправляем ответ
-    const response: TelegramStarsPaymentResponse = {
-      success: true,
-      invoiceLink,
-      data: {
-        paymentId,
-        invoiceLink,
-        amount: paymentData.amount,
-        currency: 'XTR',
-        productName: paymentData.productName
-      }
-    };
-
-    return res.json(response);
-
   } catch (error: any) {
-    logger.error('Error processing Telegram Stars payment request', {
-      error: error.message,
-      stack: error.stack,
-    });
-
-    return res.status(500).json({
-      success: false,
-      error: 'Internal server error'
-    });
+    logger.error('Error in /bot-api/send-message', { error: error.message });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -354,12 +245,12 @@ app.get('/bot-api/health', (req, res) => {
 app.post('/bot-api/payment-creation-log', authenticateApiKey, requirePaymentLogging, async (req, res) => {
   try {
     const paymentCreationData: PaymentCreationLogRequest = req.body;
-    
-    // Логируем входящие данные
+
+    // Логируем только идентификаторы — полный body содержит PII
     logger.info('Received payment creation log request', {
-      body: paymentCreationData,
       userId: paymentCreationData.userId,
       paymentId: paymentCreationData.paymentId,
+      amount: paymentCreationData.amount,
     });
     
     // Валидация обязательных полей
@@ -370,11 +261,11 @@ app.post('/bot-api/payment-creation-log', authenticateApiKey, requirePaymentLogg
       });
     }
 
-    // Валидация новых обязательных полей
-    if (!paymentCreationData.firstName || !paymentCreationData.lastName || !paymentCreationData.tariffName || !paymentCreationData.product || !paymentCreationData.paymentCreationDate) {
+    // Валидация новых обязательных полей (lastName не требуем — у многих его нет в Telegram)
+    if (!paymentCreationData.firstName || !paymentCreationData.tariffName || !paymentCreationData.product || !paymentCreationData.paymentCreationDate) {
       return res.status(400).json({
         success: false,
-        error: 'Missing required fields: firstName, lastName, tariffName, product, paymentCreationDate'
+        error: 'Missing required fields: firstName, tariffName, product, paymentCreationDate'
       });
     }
 
@@ -463,6 +354,12 @@ app.post('/bot-api/payment-creation-log', authenticateApiKey, requirePaymentLogg
       stack: error.stack,
     });
 
+    channelLogger.logError({
+      message: error.message,
+      stack: error.stack,
+      context: 'payment-creation-log',
+    }).catch(() => {});
+
     return res.status(500).json({
       success: false,
       error: 'Internal server error'
@@ -471,7 +368,7 @@ app.post('/bot-api/payment-creation-log', authenticateApiKey, requirePaymentLogg
 });
 
 // Middleware для логирования
-bot.use((ctx: BotContext, next: () => Promise<void>) => {
+bot.use((ctx, next) => {
   const user = ctx.from;
   const messageText = ctx.message && 'text' in ctx.message ? ctx.message.text : 'non-text';
   
@@ -485,216 +382,10 @@ bot.use((ctx: BotContext, next: () => Promise<void>) => {
   return next();
 });
 
-// Обработка pre_checkout_query (обязательно для подтверждения оплаты)
-bot.on('pre_checkout_query', async (ctx: BotContext) => {
-  try {
-    const preCheckoutQuery = ctx.preCheckoutQuery;
-    const { id, from, currency, total_amount, invoice_payload } = preCheckoutQuery;
-    
-    logger.info('Received pre-checkout query', {
-      queryId: id,
-      userId: from.id,
-      username: from.username,
-      currency,
-      totalAmount: total_amount,
-      invoicePayload: invoice_payload
-    });
-    
-    // Здесь можно добавить дополнительные проверки:
-    // - Проверить валидность payload
-    // - Проверить доступность товара
-    // - Проверить лимиты пользователя и т.д.
-    
-    // Валидация валюты
-    if (currency !== 'XTR') {
-      logger.warn('Invalid currency in pre-checkout', {
-        queryId: id,
-        userId: from.id,
-        currency
-      });
-      
-      await ctx.answerPreCheckoutQuery(false, 'Неподдерживаемая валюта');
-      return;
-    }
-    
-    // Валидация суммы (минимум 1 звезда)
-    if (total_amount < 1) {
-      logger.warn('Invalid amount in pre-checkout', {
-        queryId: id,
-        userId: from.id,
-        totalAmount: total_amount
-      });
-      
-      await ctx.answerPreCheckoutQuery(false, 'Неверная сумма платежа');
-      return;
-    }
-    
-    // Подтверждаем платеж
-    await ctx.answerPreCheckoutQuery(true);
-    
-    logger.info('Pre-checkout query approved', {
-      queryId: id,
-      userId: from.id,
-      totalAmount: total_amount
-    });
-    
-  } catch (error: any) {
-    logger.error('Error processing pre-checkout query', {
-      error: error.message,
-      stack: error.stack,
-      queryId: ctx.preCheckoutQuery?.id,
-      userId: ctx.from?.id
-    });
-    
-    // Отклоняем платеж в случае ошибки
-    try {
-      await ctx.answerPreCheckoutQuery(false, 'Произошла техническая ошибка. Попробуйте позже.');
-    } catch (answerError: any) {
-      logger.error('Failed to answer pre-checkout query with error', {
-        error: answerError.message,
-        queryId: ctx.preCheckoutQuery?.id
-      });
-    }
-  }
-});
-
-// Обработка успешного платежа
-bot.on('successful_payment', async (ctx: BotContext) => {
-  try {
-    const payment = ctx.message.successful_payment;
-    const userId = ctx.from.id;
-    
-    logger.info('Received successful payment', {
-      userId,
-      username: ctx.from.username,
-      currency: payment.currency,
-      totalAmount: payment.total_amount,
-      invoicePayload: payment.invoice_payload,
-      telegramPaymentChargeId: payment.telegram_payment_charge_id,
-      providerPaymentChargeId: payment.provider_payment_charge_id
-    });
-    
-    // Парсим payload для получения информации о товаре
-    let productInfo = null;
-    try {
-      // Если payload содержит JSON
-      if (payment.invoice_payload.startsWith('{')) {
-        productInfo = JSON.parse(payment.invoice_payload);
-      }
-    } catch (parseError) {
-      logger.warn('Could not parse invoice payload as JSON', {
-        userId,
-        payload: payment.invoice_payload
-      });
-    }
-    
-    // Создаем объект для логирования платежа
-    const paymentLog: PaymentLog = {
-      userId,
-      username: ctx.from.username,
-      firstName: ctx.from.first_name,
-      lastName: ctx.from.last_name,
-      paymentId: payment.telegram_payment_charge_id,
-      amount: payment.total_amount,
-      currency: payment.currency,
-      registrationTime: new Date(), // Можно улучшить, сохранив время регистрации
-      paymentTime: new Date(),
-      timeToPayment: 0, // Можно улучшить, вычислив время от создания инвойса
-      utm: undefined, // Можно улучшить, сохранив UTM из payload
-      promoId: undefined, // Можно улучшить, сохранив promo из payload
-    };
-    
-    // Асинхронно логируем платеж в канал
-    channelLogger.logPayment(paymentLog).catch((error: any) => {
-      logger.error('Failed to log successful payment to channel', { 
-        userId,
-        paymentId: payment.telegram_payment_charge_id,
-        error: error.message 
-      });
-    });
-    
-    // Здесь добавьте свою бизнес-логику:
-    // - Активировать подписку пользователя
-    // - Добавить премиум-функции
-    // - Обновить базу данных
-    // - Отправить уведомление в другие системы
-    
-    // Например, если у вас есть API для активации подписки:
-    /*
-    try {
-      await ApiService.activateSubscription({
-        userId,
-        paymentId: payment.telegram_payment_charge_id,
-        amount: payment.total_amount,
-        productInfo
-      });
-    } catch (activationError) {
-      logger.error('Failed to activate subscription', {
-        userId,
-        paymentId: payment.telegram_payment_charge_id,
-        error: activationError.message
-      });
-      
-      // Можно отправить уведомление администратору
-      // или добавить в очередь для повторной обработки
-    }
-    */
-    
-    // Отправляем подтверждение пользователю
-    const confirmationMessage = 
-      `✅ <b>Платеж успешно выполнен!</b>\n\n` +
-      `💰 Сумма: ${payment.total_amount} ⭐️\n` +
-      `🆔 ID платежа: <code>${payment.telegram_payment_charge_id}</code>\n\n` +
-      `Спасибо за покупку! Ваш доступ активирован.\n\n` +
-      `🚀 Откройте приложение, чтобы воспользоваться новыми возможностями:`;
-    
-    await ctx.reply(confirmationMessage, {
-      parse_mode: 'HTML',
-      reply_markup: {
-        inline_keyboard: [[
-          {
-            text: '🚀 Открыть приложение',
-            web_app: { url: config.MINI_APP_URL }
-          }
-        ]]
-      }
-    });
-    
-    logger.info('Successfully processed payment', {
-      userId,
-      paymentId: payment.telegram_payment_charge_id,
-      amount: payment.total_amount
-    });
-    
-  } catch (error: any) {
-    logger.error('Error processing successful payment', {
-      error: error.message,
-      stack: error.stack,
-      userId: ctx.from?.id,
-      paymentId: ctx.message?.successful_payment?.telegram_payment_charge_id
-    });
-    
-    // Отправляем сообщение об ошибке пользователю
-    try {
-      await ctx.reply(
-        '⚠️ Платеж получен, но произошла ошибка при обработке.\n\n' +
-        'Обратитесь в поддержку с ID платежа: ' +
-        `<code>${ctx.message?.successful_payment?.telegram_payment_charge_id}</code>`,
-        { parse_mode: 'HTML' }
-      );
-    } catch (replyError: any) {
-      logger.error('Failed to send error message to user', {
-        error: replyError.message,
-        userId: ctx.from?.id
-      });
-    }
-  }
-});
-
 // Команда для поддержки по платежам (обязательна согласно требованиям Telegram)
-bot.use(async (ctx: BotContext, next: () => Promise<void>) => {
+bot.use(async (ctx, next) => {
   if (ctx.message && 'text' in ctx.message && ctx.message.text === '/paysupport') {
-    const userId = ctx.from.id;
+    const userId = ctx.from?.id;
     
     logger.info('Processing /paysupport command', { userId });
     
@@ -717,10 +408,12 @@ bot.use(async (ctx: BotContext, next: () => Promise<void>) => {
 });
 
 // Обработчик команды /start
-bot.start(async (ctx: BotContext) => {
+bot.start(async (ctx) => {
   const startTime = Date.now();
   const userId = ctx.from.id;
-  const payload = ctx.startPayload || '';
+  // В Telegraf 4.16 payload команды /start доступен через ctx.payload
+  // (ctx.startPayload помечен deprecated)
+  const payload = ctx.payload || '';
   
   logger.info('Processing /start command', {
     userId,
@@ -860,17 +553,18 @@ bot.start(async (ctx: BotContext) => {
 });
 
 // Обработчик команды /help
-bot.help(async (ctx: BotContext) => {
+bot.help(async (ctx) => {
   const userId = ctx.from.id;
   
   logger.info('Processing /help command', { userId });
   
-  const helpMessage = 
+  const helpMessage =
     `ℹ️ <b>Помощь</b>\n\n` +
     `Этот бот открывает Mini App для изучения английского языка.\n\n` +
     `<b>Команды:</b>\n` +
     `• /start — открыть приложение\n` +
-    `• /help — показать эту справку\n\n` +
+    `• /help — показать эту справку\n` +
+    `• /paysupport — поддержка по платежам и возвратам\n\n` +
     `Нажмите кнопку ниже, чтобы открыть приложение:`;
 
   await ctx.reply(helpMessage, {
@@ -887,7 +581,7 @@ bot.help(async (ctx: BotContext) => {
 });
 
 // Обработчик сообщений (включая invoice)
-bot.on('message', async (ctx: BotContext) => {
+bot.on('message', async (ctx) => {
   const userId = ctx.from.id;
   
   // Проверяем, есть ли в сообщении информация об инвойсе
@@ -921,64 +615,80 @@ bot.on('message', async (ctx: BotContext) => {
       }
     );
   } else {
-    // Для не-текстовых сообщений
-    logger.info('Unknown non-text message received', { 
-      userId, 
+    // Для не-текстовых сообщений отвечаем тем же fallback — иначе бот выглядит «зависшим»
+    logger.info('Unknown non-text message received', {
+      userId,
       messageType: Object.keys(ctx.message).join(', ')
     });
+
+    await ctx.reply(
+      'Я понимаю только команды. Используйте /start для начала работы или /help для справки.',
+      {
+        reply_markup: {
+          inline_keyboard: [[
+            {
+              text: '🚀 Открыть приложение',
+              web_app: { url: config.MINI_APP_URL }
+            }
+          ]]
+        }
+      }
+    );
   }
 });
 
 // Обработка ошибок
-bot.catch((err: any, ctx: BotContext) => {
+bot.catch((err, ctx) => {
+  const error = err instanceof Error ? err : new Error(String(err));
+
   logger.error('Bot error', {
     userId: ctx.from?.id,
-    error: err.message,
-    stack: err.stack,
+    error: error.message,
+    stack: error.stack,
   });
+
+  // Репортим критичную ошибку в лог-канал (best-effort, с троттлингом внутри)
+  channelLogger.logError({
+    message: error.message,
+    stack: error.stack,
+    context: 'bot.catch',
+    userId: ctx.from?.id,
+  }).catch(() => {});
+
+  // Best-effort ответ пользователю — тишина при ошибке хуже честного сообщения
+  ctx.reply('Что-то пошло не так. Попробуйте ещё раз: /start').catch(() => {});
 });
 
-// Функция для создания возврата (опционально)
-export async function refundPayment(paymentChargeId: string, reason?: string): Promise<boolean> {
+// Меню команд и постоянная кнопка входа в Mini App.
+// Без setMyCommands меню «/» в клиенте пустое, без Menu Button у пользователя
+// нет постоянной точки входа в приложение, если он промотал приветствие.
+async function setupBotUi(): Promise<void> {
   try {
-    const telegramApiUrl = `https://api.telegram.org/bot${config.BOT_TOKEN}/refundStarPayment`;
-    const response = await fetch(telegramApiUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    await bot.telegram.setMyCommands([
+      { command: 'start', description: 'Открыть приложение' },
+      { command: 'help', description: 'Справка' },
+      { command: 'paysupport', description: 'Поддержка по платежам' },
+    ]);
+
+    await bot.telegram.setChatMenuButton({
+      menuButton: {
+        type: 'web_app',
+        text: 'Учиться',
+        web_app: { url: config.MINI_APP_URL },
       },
-      body: JSON.stringify({
-        telegram_payment_charge_id: paymentChargeId
-      })
     });
-    
-    const result = await response.json() as { ok: boolean; description?: string };
-    
-    if (!result.ok) {
-      logger.error('Failed to refund payment', {
-        paymentChargeId,
-        error: result.description
-      });
-      return false;
-    }
-    
-    logger.info('Payment refunded successfully', {
-      paymentChargeId,
-      reason
-    });
-    
-    return true;
+
+    logger.info('Bot commands menu and menu button configured');
   } catch (error: any) {
-    logger.error('Error refunding payment', {
-      paymentChargeId,
-      error: error.message
-    });
-    return false;
+    logger.error('Failed to configure bot commands/menu button', { error: error.message });
   }
 }
 
 // Функция для запуска бота
 async function startBot() {
+  // HTTP-сервер и режим работы бота — нужны для graceful shutdown
+  let server: import('http').Server | undefined;
+  let isWebhookMode = false;
   try {
     // Проверяем подключение к API
     const apiHealthy = await ApiService.healthCheck();
@@ -1000,6 +710,9 @@ async function startBot() {
       logger.info('Channel logging disabled');
     }
 
+    // Меню команд и Menu Button не зависят от режима (webhook/polling)
+    await setupBotUi();
+
     if (process.env.NODE_ENV === 'production') {
       // В продакшене используем webhook
       const webhookUrl = process.env.WEBHOOK_URL;
@@ -1013,31 +726,30 @@ async function startBot() {
         : `/${config.WEBHOOK_PATH}`;
       const fullWebhookUrl = `${webhookUrl.replace(/\/+$/, '')}${path}`;
 
-      // (опционально) секрет для Bot API
+      // Секрет для Bot API (проверка заголовка x-telegram-bot-api-secret-token)
       const secretToken = process.env.TELEGRAM_SECRET_TOKEN;
-
-      // Подключаем middleware Telegraf для вебхука
-      app.use((bot as any).webhookCallback(path));
-
-      // (опционально) своя проверка секретного заголовка
-      if (secretToken) {
-        app.use(path, (req, res, next) => {
-          if (req.get('x-telegram-bot-api-secret-token') !== secretToken) {
-            return res.sendStatus(401);
-          }
-          return next();
-        });
+      if (!secretToken) {
+        logger.warn('TELEGRAM_SECRET_TOKEN is not set — webhook secret validation disabled');
       }
 
+      isWebhookMode = true;
+
+      // Подключаем middleware Telegraf для вебхука.
+      // Встроенная проверка secretToken сама вернёт 403 на неверный секрет.
+      app.use(bot.webhookCallback(path, secretToken ? { secretToken } : undefined));
+
       // Стартуем сервер, а уже потом выставляем webhook
-      app.listen(config.PORT, async () => {
+      server = app.listen(config.PORT, async () => {
         logger.info('Express server started', { port: config.PORT });
-        
+
         // Пытаемся установить webhook с ретраями
         const setWebhookWithRetry = async (retries = 5, delay = 10000): Promise<boolean> => {
           for (let attempt = 1; attempt <= retries; attempt++) {
             try {
-              await bot.telegram.setWebhook(fullWebhookUrl);
+              await bot.telegram.setWebhook(
+                fullWebhookUrl,
+                secretToken ? { secret_token: secretToken } : undefined
+              );
               logger.info('Webhook set successfully', { url: fullWebhookUrl, attempt });
               return true;
             } catch (err: any) {
@@ -1064,6 +776,14 @@ async function startBot() {
         }
       });
 
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        logger.error('HTTP server error', {
+          error: err.message,
+          code: err.code,
+          port: config.PORT,
+        });
+      });
+
       logger.info('Bot started with webhook', { port: config.PORT });
 
     } else {
@@ -1071,8 +791,16 @@ async function startBot() {
       await bot.telegram.deleteWebhook().catch(() => {});
       logger.info('Webhook removed for development');
 
-      app.listen(config.PORT, () => {
+      server = app.listen(config.PORT, () => {
         logger.info('Express server started', { port: config.PORT });
+      });
+
+      server.on('error', (err: NodeJS.ErrnoException) => {
+        logger.error('HTTP server error', {
+          error: err.message,
+          code: err.code,
+          port: config.PORT,
+        });
       });
 
       await bot.launch();
@@ -1086,9 +814,33 @@ async function startBot() {
     });
 
     // Graceful shutdown
-    process.once('SIGINT', () => bot.stop('SIGINT'));
-    process.once('SIGTERM', () => bot.stop('SIGTERM'));
-    
+    const shutdown = (signal: string) => {
+      logger.info('Received shutdown signal, stopping gracefully', { signal });
+
+      // В webhook-режиме bot.launch() не вызывался, поэтому bot.stop()
+      // бросит 'Bot is not running!'. Останавливаем только в polling-режиме.
+      if (!isWebhookMode) {
+        try {
+          bot.stop(signal);
+        } catch (err: any) {
+          logger.warn('bot.stop() failed during shutdown', { error: err.message });
+        }
+      }
+
+      // Корректно закрываем HTTP-сервер Express
+      if (server) {
+        server.close(() => {
+          logger.info('HTTP server closed');
+          process.exit(0);
+        });
+      } else {
+        process.exit(0);
+      }
+    };
+
+    process.once('SIGINT', () => shutdown('SIGINT'));
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+
   } catch (error: any) {
     logger.error('Failed to start bot', {
       error: error.message,
